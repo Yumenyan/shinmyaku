@@ -190,9 +190,10 @@ function text(s, x, y, size = 13, color = T.ink, o = {}) {
   ctx.fillStyle = color; ctx.textAlign = o.a || 'left'; ctx.textBaseline = o.b || 'middle';
   if (o.ls && 'letterSpacing' in ctx) ctx.letterSpacing = o.ls + 'px';
   s = String(s);
-  if (o.max && ctx.measureText(s).width > o.max) {
-    while (s.length > 1 && ctx.measureText(s + '…').width > o.max) s = s.slice(0, -1);
-    s += '…';
+  if (o.max && ctx.measureText(s.length > 160 ? (s = s.slice(0, 160)) : s).width > o.max) {   // long lists are cut first, then the fit is found by halving (never char by char)
+    let lo = 0, hi = s.length;
+    while (lo < hi) { const m = (lo + hi + 1) >> 1; if (ctx.measureText(s.slice(0, m) + '…').width <= o.max) lo = m; else hi = m - 1; }
+    s = s.slice(0, Math.max(1, lo)) + '…';
   }
   ctx.fillText(s, x, y);
   const w = ctx.measureText(s).width;
@@ -412,17 +413,19 @@ const MapView = {
   layers: [],
   releaseIdle() {
     const now = performance.now();
-    for (const st of this.layers) if (st.cv.width > 1 && now - st.used > 6000) { st.cv.width = st.cv.height = 0; st.skey = ''; st.snap = null; }
-    if (this.base.width > 1 && now - (this.baseUsed || 0) > 6000) { this.base.width = this.base.height = 0; this.key = ''; this.snap = null; }
+    for (const st of this.layers) if (st.cv.width > 1 && now - st.used > 30000) { st.cv.width = st.cv.height = 0; st.skey = ''; st.snap = null; }
+    if (this.base.width > 1 && now - (this.baseUsed || 0) > 30000) { this.base.width = this.base.height = 0; this.key = ''; this.snap = null; }
   },
   // a layer drawn onto its own canvas is shifted/scaled while the map moves, and redrawn once the view settles
+  // a stale image is only stretched a little; beyond that it is redrawn (a huge stretch is costly and ugly)
+  scaleOk(s) { const f = this.k / s.k; return f > .25 && f < 4; },
   snapDraw(c, s) { const [cx, cy] = this.center(), f = this.k / s.k; ctx.drawImage(c, cx * (1 - f) + (s.x - this.x) * this.k, cy * (1 - f) + (s.y - this.y) * this.k, W * f, H * f); },
   layer(st, extra, build) {
     const skey = [W, H, DPR, this.rect.join(), extra].join('|'), v = this.vkey;
     if (!st.reg) { st.reg = true; this.layers.push(st); }
     st.used = performance.now();
     if (st.skey === skey && st.snap && st.snap.v === v) return ctx.drawImage(st.cv, 0, 0, W, H);
-    if (st.skey === skey && st.snap && this.moving) { this.snapDraw(st.cv, st.snap); App.dirtyUntil = Math.max(App.dirtyUntil, performance.now() + 200); return; }
+    if (st.skey === skey && st.snap && this.moving && this.scaleOk(st.snap)) { this.snapDraw(st.cv, st.snap); App.dirtyUntil = Math.max(App.dirtyUntil, performance.now() + 200); return; }
     st.skey = skey; st.snap = { v, x: this.x, y: this.y, k: this.k };
     if (st.cv.width !== cv.width || st.cv.height !== cv.height) { st.cv.width = cv.width; st.cv.height = cv.height; }
     const c = st.cv.getContext('2d'); c.setTransform(1, 0, 0, 1, 0, 0); c.clearRect(0, 0, st.cv.width, st.cv.height); c.setTransform(DPR, 0, 0, DPR, 0, 0);
@@ -462,7 +465,7 @@ const MapView = {
     if (vkey !== this.lastV) { this.lastV = vkey; this.movedAt = now; }
     this.moving = now - (this.movedAt || 0) < 140;
     const snap = this.snap;
-    if (this.key === skey && snap && vkey !== snap.v && this.moving) {
+    if (this.key === skey && snap && vkey !== snap.v && this.moving && this.scaleOk(snap)) {
       box(0, 0, W, H, T.sea0);
       this.snapDraw(this.base, snap);
       App.dirtyUntil = Math.max(App.dirtyUntil, now + 200);   // come back and redraw sharply
@@ -555,27 +558,31 @@ function stationMarks(e) {
   e._marksN = e.points?.length || 0;
   return e._marks = [...g.values()].sort((a, b) => a.s - b.s);
 }
-// shindo badges at each municipality, thinned out so that they never pile up
+// shindo badges at each municipality, thinned out so that they never pile up.
+// The badges are painted once onto a layer (re-done only when the view settles); only the hover ring is drawn every frame.
+const markSt = { cv: document.createElement('canvas'), items: [] };
 function drawStationMarks(e) {
-  const marks = stationMarks(e), cell = 26;
-  const best = new Map();
-  for (const m of marks) {
-    const [x, y] = MapView.project(m.lon, m.lat);
-    if (x < -20 || y < -20 || x > W + 20 || y > H + 20) continue;
-    const k = Math.round(x / cell) + ',' + Math.round(y / cell), o = best.get(k);
-    if (!o) best.set(k, { m, x, y, n: 1 }); else { o.n++; if (m.s >= o.m.s) { o.m = m; o.x = x; o.y = y; } }
-  }
-  const list = [...best.values()].sort((a, b) => a.m.s - b.m.s);
+  const marks = stationMarks(e);
+  MapView.layer(markSt, e.id + '|' + marks.length + '|' + App.set.theme, () => {
+    const cell = W < 500 ? 30 : 26, best = new Map();
+    for (const m of marks) {
+      const [x, y] = MapView.project(m.lon, m.lat);
+      if (x < -20 || y < -20 || x > W + 20 || y > H + 20) continue;
+      const k = Math.round(x / cell) + ',' + Math.round(y / cell), o = best.get(k);
+      if (!o) best.set(k, { m, x, y, n: 1 }); else { o.n++; if (m.s >= o.m.s) { o.m = m; o.x = x; o.y = y; } }
+    }
+    markSt.items = [...best.values()].sort((a, b) => a.m.s - b.m.s);
+    for (const o of markSt.items) hexBadge(o.x, o.y, o.m.s >= 40 ? 13 : 11, o.m.s);
+  });
   // a finger leaves no hover: the last tap is used for a few seconds instead
   const tap = UI.tap && performance.now() - UI.tap.at < 4500 ? UI.tap : null, px = UI.mx >= 0 ? UI.mx : tap ? tap.x : -1, py = UI.mx >= 0 ? UI.my : tap ? tap.y : -1;
+  if (MapView.moving || px < 0) return;
   let hover = null, hd = (tap && UI.mx < 0 ? 30 : 15) ** 2;
-  for (const o of list) {
-    const r = o.m.s >= 40 ? 13 : 11;
-    hexBadge(o.x, o.y, r, o.m.s);
-    const d = (o.x - px) ** 2 + (o.y - py) ** 2; if (d < hd) { hd = d; hover = o; }
-  }
+  for (const o of markSt.items) { const d = (o.x - px) ** 2 + (o.y - py) ** 2; if (d < hd) { hd = d; hover = o; } }
   if (hover && !UI.down) {
-    if (tap) App.touch(300); circle(hover.x, hover.y, 16, null, T.ink, 2); UI.tip = `${hover.m.n}（${hover.m.pref}）\n震度${scaleLabel(hover.m.s)}${hover.n > 1 ? `　ほか近くの${hover.n - 1}地域` : ''}`; }
+    if (tap) App.touch(300);
+    circle(hover.x, hover.y, 16, null, T.ink, 2); UI.tip = `${hover.m.n}（${hover.m.pref}）\n震度${scaleLabel(hover.m.s)}${hover.n > 1 ? `　ほか近くの${hover.n - 1}地域` : ''}`;
+  }
 }
 
 /* ========= data sources ========= */
@@ -984,7 +991,7 @@ function fitEvent(e) {
 function autoPick() {
   const base = histBase(), ok = e => e.lat != null && !e.foreign && (e.si || 0) > 0;
   let pick = null;
-  for (let i = 0; i < base.length && i < 80 && !pick; i++) if (ok(base[i]) && stationMarks(base[i]).length) pick = base[i];
+  for (let i = 0; i < base.length && i < 80 && !pick; i++) if (ok(base[i]) && base[i].points?.some(p => !p.isArea && p.scale > 0)) pick = base[i];   // cheap check: the marks are worked out only for the one chosen
   if (!pick) pick = base.find(ok);
   if (!pick) { if (Net.booted) App.hist.auto = false; return; }
   App.hist.auto = false; App.select(pick);
@@ -1023,19 +1030,20 @@ function drawEvents(list) {
   });
 }
 
-const estSt = { cv: document.createElement('canvas') };
-function drawEstimate(e) {
+const estSt = { cv: document.createElement('canvas') }, estSt2 = { cv: document.createElement('canvas') };
+function drawEstimate(e, st = estSt) {
   if (e.lat == null || e.mag == null || (e.dep ?? 0) > 150) return;
   ctx.globalAlpha = 0.55;
-  MapView.layer(estSt, e.id + '|' + e.mag, c => {
+  MapView.layer(st, e.id + '|' + e.mag + '|' + e.dep, c => {
     MapView.worldTransform(c); c.clip(GEO.japan);
     c.setTransform(DPR, 0, 0, DPR, 0, 0);
-    const st = 7;
-    for (let y = L.top; y < H; y += st) for (let x = 0; x < W; x += st) {
-      const [lon, lat] = MapView.invert(x + st / 2, y + st / 2);
+    const step = L.narrow ? 10 : 7, cells = new Map();   // colours are batched: one fill per colour
+    for (let y = L.top; y < H; y += step) for (let x = 0; x < W; x += step) {
+      const [lon, lat] = MapView.invert(x + step / 2, y + step / 2);
       const code = intensityCode(estIntensity(e.mag, e.dep, distKm(e.lat, e.lon, lat, lon)));
-      if (code) { c.fillStyle = scaleColor(code); c.fillRect(x, y, st + .5, st + .5); }
+      if (code) { let a = cells.get(code); if (!a) cells.set(code, a = []); a.push(x, y); }
     }
+    for (const [code, a] of cells) { c.fillStyle = scaleColor(code); c.beginPath(); for (let i = 0; i < a.length; i += 2) c.rect(a[i], a[i + 1], step + .5, step + .5); c.fill(); }
   });
   ctx.globalAlpha = 1;
 }
@@ -1073,7 +1081,7 @@ function drawWaves() {
   App.waves = App.waves.filter(w => waveElapsed(w) < (w.replay ? 330 : 300));
   for (const w of App.waves) {
     const t = waveElapsed(w), rp = surfaceRadius(VP, t, w.dep), rs = surfaceRadius(VS, t, w.dep);
-    if (w.replay && App.estimate && w.mag) drawEstimate({ id: 'w' + w.lat + w.lon, lat: w.lat, lon: w.lon, mag: w.mag, dep: w.dep });
+    if (w.replay && App.estimate && w.mag) drawEstimate({ id: 'w' + w.lat + w.lon, lat: w.lat, lon: w.lon, mag: w.mag, dep: w.dep }, estSt2);
     if (rp > 0) { geoCircle(w.lat, w.lon, rp); ctx.strokeStyle = '#4fc3ff'; ctx.lineWidth = 2; ctx.stroke(); }
     if (rs > 0) { geoCircle(w.lat, w.lon, rs); ctx.fillStyle = 'rgba(255,70,70,.13)'; ctx.fill(); ctx.strokeStyle = '#ff4646'; ctx.lineWidth = 3.5; ctx.stroke(); }
     const [x, y] = MapView.project(w.lon, w.lat);
@@ -1147,6 +1155,15 @@ function drawMapTools() {
 
 /* ========= chrome: navigation rail, header, drawer ========= */
 const TABS = [['live', 'モニター'], ['history', '履歴'], ['stats', '分析'], ['space', '3D震源'], ['guide', '防災'], ['settings', '設定']];
+// the towns that reported the strongest shindo of each prefecture (a few are enough to read)
+function prefNames(e) {
+  if (e._pn && e._pnN === (e.points?.length || 0)) return e._pn;
+  const o = {};
+  for (const p of e.points || []) { const k = p.pref + p.scale, a = o[k] || (o[k] = []); if (a.length < 40) a.push(p.addr); }
+  for (const k in o) o[k] = o[k].join('、');
+  e._pnN = e.points?.length || 0;
+  return e._pn = o;
+}
 function setTab(id) {
   const entering = App.tab !== id;
   if (entering) App.tabAt = performance.now();
@@ -1444,12 +1461,11 @@ function panelDetail(x, y, w, h) {
   const prefs = Object.entries(e.prefs || {}).sort((a, b) => b[1] - a[1]);
   if (prefs.length) {
     cy += section('観測された震度', x, cy, iw, `${prefs.length}都道府県`);
-    const pts = [...(e.points || [])].sort((a, b) => b.scale - a.scale);
+    const names = prefNames(e);   // worked out once per report, not on every frame
     for (const [pref, s] of prefs) {
-      const names = pts.filter(p => p.pref === pref && p.scale === s).map(p => p.addr);
       if (cy > y - 50 && cy < y + h) {
         hexBadge(x + 16, cy + 20, 15, s);
-        text(pref, x + 40, cy + 13, 12.5, T.ink, { w: 800 }); text(names.join('、'), x + 40, cy + 29, 10, T.sub, { max: iw - 44 });
+        text(pref, x + 40, cy + 13, 12.5, T.ink, { w: 800 }); text(names[pref + s] || '', x + 40, cy + 29, 10, T.sub, { max: iw - 44 });
         hline(x + 40, cy + 41, iw - 40);
       }
       cy += 44;
@@ -2062,8 +2078,14 @@ function stepFling() {
   const f = Math.pow(.9965, dt); fling.vx *= f; fling.vy *= f;
   if (Math.hypot(fling.vx, fling.vy) < .03) fling.vx = fling.vy = 0;
 }
+let neCache = null;
 function nearestEvent(px, py) {
   if (histView() && App.sel) return null;
+  const key = px + '|' + py + '|' + MapView.vkey + '|' + App.rev + '|' + App.tab + '|' + App.hist.view;   // the answer only changes when one of these does
+  if (neCache && neCache.key === key) return neCache.val;
+  return (neCache = { key, val: nearestEvent0(px, py) }).val;
+}
+function nearestEvent0(px, py) {
   let best = null, bd = TOUCH ? 26 * 26 : 100;
   for (const e of mapEvents()) {
     if (e.lat == null) continue;
@@ -2186,7 +2208,7 @@ function resize() {
   DPR = Math.min(TOUCH ? 1.35 : 1.5, devicePixelRatio || 1); W = innerWidth; H = innerHeight;
   cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR);
   cv.style.width = W + 'px'; cv.style.height = H + 'px';
-  MapView.key = ''; evSt.skey = ''; estSt.skey = ''; App.touch();
+  MapView.key = ''; evSt.skey = ''; estSt.skey = ''; estSt2.skey = ''; markSt.skey = ''; App.touch();
 }
 addEventListener('resize', resize);
 
